@@ -7,10 +7,15 @@ import {
   HIGHLIGHT_PRESETS,
   backgroundUrl,
   baseColours,
+  clampDim,
+  clampFontSize,
   clearThemeOverrides,
   contrastInk,
+  luminance,
   normaliseTheme,
+  normalizeHex,
   parseThemesFile,
+  rgba,
   resolveColours,
   resolveTheme,
   themeTemplate,
@@ -409,5 +414,298 @@ describe("a null image override must not erase the theme wallpaper", () => {
     const applied = resolveTheme(themed, cleared);
     expect(applied.background.mode).toBe("image");
     expect(applied.background.image).toBe("/themes/backgrounds/aurora.jpg");
+  });
+});
+
+describe("colour maths", () => {
+  it("computes WCAG luminance at the extremes and at mid grey", () => {
+    expect(luminance("#000000")).toBeCloseTo(0, 5);
+    expect(luminance("#FFFFFF")).toBeCloseTo(1, 5);
+    expect(luminance("#808080")).toBeCloseTo(0.2159, 3);
+    expect(luminance("#808080")).toBeLessThan(luminance("#A0A0A0"));
+  });
+
+  it("normalises hex with or without a hash", () => {
+    expect(normalizeHex("#ff940e")).toBe("#FF940E");
+    expect(normalizeHex("ff940e")).toBe("#FF940E");
+    expect(normalizeHex("  #7c5cff  ")).toBe("#7C5CFF");
+  });
+
+  it("rejects malformed colours", () => {
+    expect(normalizeHex("#fff")).toBeNull();
+    expect(normalizeHex("red")).toBeNull();
+    expect(normalizeHex("#gggggg")).toBeNull();
+    expect(normalizeHex("")).toBeNull();
+  });
+
+  it("builds rgba strings and clamps alpha", () => {
+    expect(rgba("#FF940E", 0.5)).toBe("rgba(255, 148, 14, 0.5)");
+    expect(rgba("#FF940E", 2)).toBe("rgba(255, 148, 14, 1)");
+    expect(rgba("#FF940E", -1)).toBe("rgba(255, 148, 14, 0)");
+    expect(rgba("nope", 0.5)).toBe("rgba(0, 0, 0, 0.5)");
+  });
+
+  it("clamps font sizes into the readable range", () => {
+    expect(clampFontSize(99)).toBe(18);
+    expect(clampFontSize(3)).toBe(13);
+    expect(clampFontSize(14.6)).toBe(15);
+    expect(clampFontSize("x")).toBe(14);
+    expect(clampFontSize(NaN)).toBe(14);
+  });
+
+  it("clamps dim values and rounds them", () => {
+    expect(clampDim(-20)).toBe(0);
+    expect(clampDim(500)).toBe(100);
+    expect(clampDim(44.6)).toBe(45);
+    expect(clampDim("x")).toBe(45);
+  });
+});
+
+describe("theme validation edge cases", () => {
+  it("falls back to the accent when highlight is missing", () => {
+    const noHighlight = { id: minimal.id, name: minimal.name, base: minimal.base, accent: "#abcdef" };
+    const r = normaliseTheme(noHighlight);
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.theme.highlight).toBe("#ABCDEF");
+  });
+
+  it("trims id and name", () => {
+    const r = normaliseTheme({ ...minimal, id: "  spaced-id ", name: "  Test Theme  " });
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.theme.id).toBe("spaced-id");
+      expect(r.theme.name).toBe("Test Theme");
+    }
+  });
+
+  it("drops unknown fields instead of carrying them through", () => {
+    const r = normaliseTheme({ ...minimal, script: "<img onerror=alert(1)>" });
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(Object.keys(r.theme)).not.toContain("script");
+      expect(Object.keys(r.theme)).toEqual(
+        expect.arrayContaining(["id", "name", "base", "accent", "highlight", "builtin"]),
+      );
+    }
+  });
+
+  it("only honours builtin when it is literally true", () => {
+    const yes = normaliseTheme({ ...minimal, builtin: true });
+    const no = normaliseTheme({ ...minimal, builtin: "yes" });
+    expect(yes.ok && yes.theme.builtin).toBe(true);
+    expect(no.ok && no.theme.builtin).toBe(false);
+  });
+
+  it("names the offending colour in the error", () => {
+    const r = normaliseTheme({ ...minimal, colours: { main: "black" } });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toMatch(/colour "main"/);
+  });
+
+  it("ignores colour keys that are not part of the palette", () => {
+    const r = normaliseTheme({ ...minimal, colours: { glow: "#123456" } });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.theme.colours).toBeUndefined();
+  });
+
+  it("treats a background without a mode as no background", () => {
+    const r = normaliseTheme({ ...minimal, background: { colour: "#000000", dim: 50 } });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.theme.background).toBeUndefined();
+  });
+
+  it("treats an empty image path as no image", () => {
+    const r = normaliseTheme({ ...minimal, background: { mode: "image", image: "" } });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.theme.background?.image).toBeUndefined();
+  });
+
+  it("ignores blank font entries", () => {
+    const r = normaliseTheme({ ...minimal, fonts: { sans: "   ", heading: "" } });
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.theme.fonts).toBeUndefined();
+  });
+});
+
+describe("themes file parsing details", () => {
+  it("always reports version 1 and keeps backgroundsPath", () => {
+    const r = parseThemesFile({ version: 5, backgroundsPath: "pics/wallpapers", themes: [minimal] });
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.file.version).toBe(1);
+      expect(r.file.backgroundsPath).toBe("pics/wallpapers");
+    }
+  });
+
+  it("rejects an empty themes array", () => {
+    const r = parseThemesFile({ themes: [] });
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.error).toMatch(/no themes/i);
+  });
+
+  it("rejects a themes field that is not an array", () => {
+    expect(parseThemesFile({ themes: "nope" }).ok).toBe(false);
+    expect(parseThemesFile({ themes: 42 }).ok).toBe(false);
+  });
+
+  it("rejects non-object theme entries", () => {
+    expect(parseThemesFile([minimal, null]).ok).toBe(false);
+    expect(parseThemesFile([minimal, "theme"]).ok).toBe(false);
+  });
+});
+
+describe("override precedence", () => {
+  const wall: ThemeDefinition = {
+    id: "wall",
+    name: "Wall",
+    base: "light",
+    accent: "#2E90FA",
+    highlight: "#22D3EE",
+    background: { mode: "image", image: "/themes/backgrounds/aurora.jpg", colour: "#101010", dim: 40 },
+  };
+
+  it("uses the light base when the theme asks for it", () => {
+    expect(resolveTheme(wall).colours.main).toBe("#FAFAF7");
+  });
+
+  it("lets an explicit background mode win over the theme", () => {
+    expect(resolveTheme(wall, { backgroundMode: "solid", backgroundColour: "#123456" }).background.mode).toBe("solid");
+    expect(resolveTheme(wall, { backgroundMode: "none" }).background.mode).toBe("none");
+  });
+
+  it("treats backgroundMode \"theme\" as the theme's own mode", () => {
+    const applied = resolveTheme(wall, { backgroundMode: "theme" });
+    expect(applied.background.mode).toBe("image");
+    expect(applied.background.image).toBe("/themes/backgrounds/aurora.jpg");
+  });
+
+  it("ignores an invalid override colour and keeps the theme colour", () => {
+    const applied = resolveTheme(wall, { backgroundColour: "red" });
+    expect(applied.background.colour).toBe("#101010");
+  });
+
+  it("upper-cases a valid override colour", () => {
+    expect(resolveTheme(wall, { backgroundColour: "#0b1220" }).background.colour).toBe("#0B1220");
+  });
+
+  it("keeps a theme heading font even when the body font is overridden", () => {
+    const heading = resolveTheme({ ...minimal, fonts: { heading: "Cinzel" } }, { font: "Georgia" });
+    expect(heading.fonts.heading).toBe("Cinzel");
+    expect(heading.fonts.sans).toBe("Georgia");
+  });
+
+  it("reuses the body override for headings when the theme has none", () => {
+    expect(resolveTheme(minimal, { font: "Georgia" }).fonts.heading).toBe("Georgia");
+  });
+
+  it("clamps the dim override", () => {
+    expect(resolveTheme(wall, { backgroundDim: 500 }).background.dim).toBe(100);
+    expect(resolveTheme(wall, { backgroundDim: -5 }).background.dim).toBe(0);
+  });
+
+  it("does not mutate the theme it resolves", () => {
+    const before = JSON.stringify(wall);
+    resolveTheme(wall, { accent: "#14B8A6" });
+    expect(JSON.stringify(wall)).toBe(before);
+  });
+});
+
+describe("solid background variables", () => {
+  it("tints every surface with the solid colour", () => {
+    const vars = themeVars(resolveTheme({ ...minimal, background: { mode: "solid", colour: "#0b1220" } }));
+    expect(vars["--app-bg"]).toBe("#0B1220");
+    expect(vars["--app-bg-image"]).toBe("none");
+    expect(vars["--app-bg-dim"]).toBe("transparent");
+    expect(vars["--bg-main-a"]).toBe("rgba(5, 5, 5, 0.55)");
+    expect(vars["--bg-sidebar-a"]).toBe("rgba(24, 24, 24, 0.75)");
+    expect(vars["--bg-panel-a"]).toBe("rgba(32, 32, 32, 0.8)");
+  });
+
+  it("keeps the toolbar alias in step with the panel", () => {
+    const vars = themeVars(resolveTheme(minimal));
+    expect(vars["--bg-toolbar"]).toBe(vars["--bg-panel"]);
+  });
+
+  it("emits the font size with a px unit", () => {
+    expect(themeVars(resolveTheme({ ...minimal, fonts: { size: 16 } }))["--font-size"]).toBe("16px");
+  });
+
+  it("keeps opaque chrome when an image mode has no image", () => {
+    const vars = themeVars(resolveTheme({ ...minimal, background: { mode: "image", image: "" } }));
+    expect(vars["--app-bg-image"]).toBe("none");
+    expect(vars["--bg-sidebar-a"]).toBe("#181818");
+  });
+});
+
+describe("image dim boundaries", () => {
+  const withDim = (dim: number) =>
+    themeVars(resolveTheme({ ...minimal, background: { mode: "image", image: "bg.jpg", dim } }));
+
+  it("renders a fully transparent veil at 0", () => {
+    expect(withDim(0)["--app-bg-dim"]).toBe("rgba(0, 0, 0, 0)");
+  });
+
+  it("renders a fully opaque veil at 100", () => {
+    expect(withDim(100)["--app-bg-dim"]).toBe("rgba(0, 0, 0, 1)");
+  });
+
+  it("translates surfaces at a fixed alpha over a wallpaper", () => {
+    const vars = withDim(60);
+    expect(vars["--bg-sidebar-a"]).toBe("rgba(24, 24, 24, 0.82)");
+    expect(vars["--bg-main-a"]).toBe("rgba(5, 5, 5, 0.35)");
+    expect(vars["--bg-panel-a"]).toBe("rgba(32, 32, 32, 0.72)");
+  });
+});
+
+describe("applying presets keeps unrelated settings", () => {
+  const loaded = {
+    themeId: "midnight",
+    accent: "#A3E635",
+    highlight: "#FFD166",
+    font: "Georgia, serif",
+    backgroundMode: "image" as const,
+    backgroundColour: "#123456",
+    backgroundImage: "data:image/jpeg;base64,AAAA",
+    backgroundDim: 80,
+  };
+
+  it("keeps the wallpaper dim, which is not a preset override", () => {
+    expect(withThemeApplied(loaded, "forest").backgroundDim).toBe(80);
+  });
+
+  it("does not mutate the appearance it was given", () => {
+    const before = JSON.stringify(loaded);
+    withThemeApplied(loaded, "forest");
+    expect(JSON.stringify(loaded)).toBe(before);
+  });
+
+  it("clearThemeOverrides is the same as re-applying the current theme", () => {
+    expect(clearThemeOverrides(loaded)).toEqual(withThemeApplied(loaded, loaded.themeId));
+  });
+
+  it("resolves to the preset's own fonts after clearing overrides", () => {
+    const preset: ThemeDefinition = { ...minimal, fonts: { sans: "Georgia", size: 16 } };
+    const applied = resolveTheme(preset, withThemeApplied(loaded, "test-theme"));
+    expect(applied.fonts.sans).toBe("Georgia");
+    expect(applied.fonts.size).toBe(16);
+  });
+});
+
+describe("theme template details", () => {
+  it("declares the backgrounds folder and a working example theme", () => {
+    const obj = JSON.parse(themeTemplate());
+    expect(obj.version).toBe(1);
+    expect(obj.backgroundsPath).toBe("backgrounds");
+    expect(obj.themes).toHaveLength(1);
+    expect(obj.themes[0].background.mode).toBe("image");
+    expect(obj.themes[0].background.image).toBe("my-background.jpg");
+  });
+
+  it("uses only valid colours and a clampable font size", () => {
+    const theme = JSON.parse(themeTemplate()).themes[0];
+    expect(clampFontSize(theme.fonts.size)).toBe(theme.fonts.size);
+    for (const hex of [theme.accent, theme.highlight, ...Object.values(theme.colours)]) {
+      expect(normalizeHex(hex as string), String(hex)).not.toBeNull();
+    }
   });
 });
